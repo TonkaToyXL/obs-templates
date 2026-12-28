@@ -415,18 +415,18 @@ def is_loopback_authority(value: str) -> bool:
     return bool(match and (match[1] is None or int(match[1]) <= 65535))
 
 
-def is_allowed_origin(origin: str) -> bool:
-    if origin == "null":
-        return True
+def loopback_origin_port(origin: str) -> int | None:
     try:
         parsed = urlparse(origin)
     except ValueError:
-        return False
-    return (
+        return None
+    if (
         parsed.scheme == "http"
         and origin == f"http://{parsed.netloc}"
         and is_loopback_authority(parsed.netloc)
-    )
+    ):
+        return parsed.port if parsed.port is not None else 80
+    return None
 
 
 def is_public_static_path(path: Path) -> bool:
@@ -443,6 +443,7 @@ def is_public_static_path(path: Path) -> bool:
 
 class BridgeHandler(SimpleHTTPRequestHandler):
     cors_origin = None
+    cors_can_write = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ASSETS), **kwargs)
@@ -452,6 +453,7 @@ class BridgeHandler(SimpleHTTPRequestHandler):
 
     def parse_request(self):
         self.cors_origin = None
+        self.cors_can_write = False
         if not super().parse_request():
             return False
         hosts = self.headers.get_all("Host", [])
@@ -459,11 +461,23 @@ class BridgeHandler(SimpleHTTPRequestHandler):
             self.send_error(403, "Loopback Host required")
             return False
         origins = self.headers.get_all("Origin", [])
-        if len(origins) == 1 and is_allowed_origin(origins[0]):
-            self.cors_origin = origins[0]
-        elif origins and self.command in {"POST", "OPTIONS"}:
+        origin = origins[0] if len(origins) == 1 else None
+        origin_port = loopback_origin_port(origin) if origin is not None else None
+        can_read = origin == "null" or origin_port is not None
+        can_write = origin_port == self.server.server_port
+        wants_write = self.command == "POST" or (
+            self.command == "OPTIONS"
+            and self.headers.get("Access-Control-Request-Method") == "POST"
+        )
+        if origins and (
+            (wants_write and not can_write)
+            or (self.command == "OPTIONS" and not can_read)
+        ):
             self.send_error(403, "Origin not allowed")
             return False
+        if can_read:
+            self.cors_origin = origin
+            self.cors_can_write = can_write
         return True
 
     def end_headers(self):
@@ -473,7 +487,8 @@ class BridgeHandler(SimpleHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         if self.cors_origin is not None:
             self.send_header("Access-Control-Allow-Origin", self.cors_origin)
-            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
+            methods = "GET, HEAD, OPTIONS, POST" if self.cors_can_write else "GET, HEAD, OPTIONS"
+            self.send_header("Access-Control-Allow-Methods", methods)
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
         super().end_headers()
 

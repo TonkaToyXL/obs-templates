@@ -59,6 +59,7 @@ def request_bridge(bridge):
                 connection.close()
 
         try:
+            request.port = server.server_port
             yield request
         finally:
             server.shutdown()
@@ -86,13 +87,51 @@ def test_rejects_invalid_host(request_bridge, hosts):
 @pytest.mark.parametrize("origin", ["http://127.0.0.1:8765", "http://localhost", "http://[::1]:80", "null"])
 def test_allows_and_echoes_valid_origin(request_bridge, origin):
     headers = [("Host", "localhost"), ("Origin", origin)]
-    for method, code in (("GET", 200), ("OPTIONS", 204), ("POST", 200)):
+    for method, code in (("GET", 200), ("OPTIONS", 204)):
         status, response_headers, _ = request_bridge(
-            method, "/config.json", headers=headers, body={} if method == "POST" else None
+            method, "/config.json", headers=headers
         )
         assert status == code
         assert response_headers["Access-Control-Allow-Origin"] == origin
         assert response_headers["Vary"] == "Origin"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_allows_config_writes_from_bridge_port(request_bridge, host):
+    origin = f"http://{host}:{request_bridge.port}"
+    headers = [("Host", "localhost"), ("Origin", origin)]
+    for method, code, extra in (
+        ("OPTIONS", 204, [("Access-Control-Request-Method", "POST")]),
+        ("POST", 200, []),
+    ):
+        status, response_headers, _ = request_bridge(
+            method, "/config.json", headers=headers + extra,
+            body={} if method == "POST" else None,
+        )
+        assert status == code
+        assert response_headers["Access-Control-Allow-Origin"] == origin
+        assert "POST" in response_headers["Access-Control-Allow-Methods"]
+
+
+def test_denies_config_writes_from_read_only_origins(request_bridge, bridge):
+    other_port = 81 if request_bridge.port == 80 else 80
+    for origin in ("null", f"http://127.0.0.1:{other_port}"):
+        headers = [("Host", "localhost"), ("Origin", origin)]
+        status, response_headers, _ = request_bridge("GET", "/config.json", headers=headers)
+        assert status == 200
+        assert response_headers["Access-Control-Allow-Origin"] == origin
+        assert "POST" not in response_headers["Access-Control-Allow-Methods"]
+        status, response_headers, _ = request_bridge(
+            "OPTIONS", "/config.json", headers=headers + [("Access-Control-Request-Method", "POST")]
+        )
+        assert status == 403
+        assert "Access-Control-Allow-Origin" not in response_headers
+        status, response_headers, _ = request_bridge(
+            "POST", "/config.json", headers=headers, body={"brandName": "Ignored"}
+        )
+        assert status == 403
+        assert "Access-Control-Allow-Origin" not in response_headers
+    assert not bridge.BRANDING_USER_FILE.exists()
 
 
 @pytest.mark.parametrize(
