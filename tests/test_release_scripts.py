@@ -98,3 +98,15 @@ def test_package_only_prunes_old_versions_of_exact_template_slug(repository):
     assert not old_release.exists()
     assert (dist / f"{template.name}-v3.0.0.zip").is_file()
     assert sibling_release.read_bytes() == contents
+
+
+def test_readme_download_table_preserves_backslashes_in_display_name(repository):
+    manifest_path = repository / "templates/cozy-cabin-yeti/manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["name"] = r"North\Blue"
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = run_script(repository, "generate-readme-downloads")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert r"| **North\Blue** |" in (repository / "README.md").read_text()
