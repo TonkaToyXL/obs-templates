@@ -405,8 +405,10 @@ def take_pending_logo() -> dict | None:
 
 def resolve_logo_path(rel: str) -> Path:
     path = (ROOT / clean_relative_path(rel, 160)).resolve()
-    if not path.is_relative_to(ROOT.resolve()):
-        raise ValueError("logo path escapes template root")
+    try:
+        path.relative_to(ROOT.resolve())
+    except ValueError:
+        raise ValueError("logo path escapes template root") from None
     return path
 
 
