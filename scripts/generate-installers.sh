@@ -483,8 +483,10 @@ import json, sys
 print(json.load(open(sys.argv[1], encoding="utf-8"))["name"])
 PY
 )"
-  write_mac_launcher "$dir" "$name"
-  write_windows_launcher "$dir" "$name"
+  launcher_name="$name"
+  [[ "$launcher_name" =~ ^[[:alnum:]\ _-]+$ ]] || launcher_name="$id"
+  write_mac_launcher "$dir" "$launcher_name"
+  write_windows_launcher "$dir" "$launcher_name"
   generate_guide "$dir" "$id"
   echo "installers: $id"
 done

@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TEMPLATES="$ROOT/templates"
-DIST="$ROOT/dist"
+DIST="${1:-$ROOT/dist}"
 
 FAIL=0
 
@@ -130,19 +130,17 @@ for zip in "$DIST"/*.zip; do
   fi
 
   content_status=0
-  content_hits="$(unzip -p "$zip" | rg -a -n -i "$ZIP_PATTERN")" || content_status=$?
+  content_hits="$(unzip -p "$zip" | rg -a -c -i "$ZIP_PATTERN")" || content_status=$?
   name_status=0
-  name_hits="$(unzip -Z1 "$zip" | rg -n -i "$ZIP_PATTERN")" || name_status=$?
+  name_hits="$(unzip -Z1 "$zip" | rg -a -c -i "$ZIP_PATTERN")" || name_status=$?
 
   if (( content_status >= 2 || name_status >= 2 )); then
     red "FAIL: archive scanner error in $(basename "$zip")"
-    [[ -n "$content_hits" ]] && echo "$content_hits"
-    [[ -n "$name_hits" ]] && echo "$name_hits"
     FAIL=1
   elif [[ -n "$content_hits" || -n "$name_hits" ]]; then
     red "FAIL: personal data in $(basename "$zip")"
-    [[ -n "$name_hits" ]] && printf 'entry: %s\n' "$name_hits"
-    [[ -n "$content_hits" ]] && echo "$content_hits" | head -20
+    printf '  Matching archive entries: %s (names), %s matching content lines\n' \
+      "${name_hits:-0}" "${content_hits:-0}"
     FAIL=1
   else
     ok "zip clean: $(basename "$zip")"
@@ -183,7 +181,7 @@ else
     id="$(basename "$dir")"
     [[ "$id" == _* ]] && continue
     [[ -f "$dir/manifest.json" ]] || continue
-    version="$(python3 -c "import json; print(json.load(open('$dir/manifest.json'))['version'])")"
+    version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$dir/manifest.json")"
     ok "manifest: $id v$version"
   done
 fi

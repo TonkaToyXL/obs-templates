@@ -37,18 +37,22 @@ fi
 mkdir -p "$DIR/assets" "$DIR/overlays" "$DIR/docs"
 [[ "$INSTALL_TYPE" == "scene-collection" ]] && mkdir -p "$DIR/scene"
 
-cat > "$DIR/manifest.json" <<EOF
-{
-  "id": "$ID",
-  "name": "$NAME",
-  "version": "1.0.0",
-  "description": "Short one-line description for the download table.",
-  "obsMinVersion": "30.0",
-  "installType": "$INSTALL_TYPE",
-  "tags": [],
-  "canvas": "any"
-}
-EOF
+python3 - "$ID" "$NAME" "$INSTALL_TYPE" > "$DIR/manifest.json" <<'PY'
+import json
+import sys
+
+template_id, name, install_type = sys.argv[1:]
+print(json.dumps({
+    "id": template_id,
+    "name": name,
+    "version": "1.0.0",
+    "description": "Short one-line description for the download table.",
+    "obsMinVersion": "30.0",
+    "installType": install_type,
+    "tags": [],
+    "canvas": "any",
+}, indent=2))
+PY
 
 if [[ "$INSTALL_TYPE" == "scene-collection" ]]; then
   INSTALL_SECTION='## Install (easiest — double-click)

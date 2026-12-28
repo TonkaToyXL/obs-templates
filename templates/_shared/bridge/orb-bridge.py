@@ -15,11 +15,13 @@ import os
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     import websockets
@@ -38,6 +40,12 @@ MAX_LOG_BYTES = 256_000
 STARTED_AT = time.time()
 LOGO_SOURCE_NAME = "Stream Logo"
 LOGO_FILTER_NAME = "Logo Opacity"
+LOOPBACK_AUTHORITY = re.compile(
+    r"(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", re.IGNORECASE
+)
+STATIC_DIRS = {"assets", "fonts", "overlays"}
+PRIVATE_STATIC_NAMES = {"bridge", "venv", "branding-override.json", "branding.user.json"}
+PRIVATE_STATIC_SUFFIXES = {".py", ".sh", ".bat", ".command", ".log", ".pid"}
 
 
 def _default_bridge_port() -> int:
@@ -149,6 +157,7 @@ state = {
 
 _pending_logo: dict | None = None
 _pending_logo_lock = threading.Lock()
+_config_lock = threading.Lock()
 _last_log_at = 0.0
 _offline_logged = False
 
@@ -169,14 +178,25 @@ def load_branding() -> dict:
     return branding
 
 
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".", delete=False
+        ) as handle:
+            tmp = Path(handle.name)
+            handle.write(content)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def write_branding_js(branding: dict) -> None:
-    BRANDING_JS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = BRANDING_JS_FILE.with_suffix(".js.tmp")
-    tmp.write_text(
-        "window.BRANDING = " + json.dumps(branding, indent=2) + ";\n",
-        encoding="utf-8",
+    atomic_write_text(
+        BRANDING_JS_FILE, "window.BRANDING = " + json.dumps(branding, indent=2) + ";\n"
     )
-    tmp.replace(BRANDING_JS_FILE)
 
 
 def clamp_number(value, lo: float, hi: float) -> float:
@@ -385,25 +405,76 @@ def take_pending_logo() -> dict | None:
 
 def resolve_logo_path(rel: str) -> Path:
     path = (ROOT / clean_relative_path(rel, 160)).resolve()
-    if not str(path).startswith(str(ROOT.resolve())):
+    if not path.is_relative_to(ROOT.resolve()):
         raise ValueError("logo path escapes template root")
     return path
 
 
+def is_loopback_authority(value: str) -> bool:
+    match = LOOPBACK_AUTHORITY.fullmatch(value)
+    return bool(match and (match[1] is None or int(match[1]) <= 65535))
+
+
+def is_allowed_origin(origin: str) -> bool:
+    if origin == "null":
+        return True
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and origin == f"http://{parsed.netloc}"
+        and is_loopback_authority(parsed.netloc)
+    )
+
+
+def is_public_static_path(path: Path) -> bool:
+    return (
+        len(path.parts) > 1
+        and path.parts[0] in STATIC_DIRS
+        and all(
+            not part.startswith(".") and part.lower() not in PRIVATE_STATIC_NAMES
+            for part in path.parts
+        )
+        and path.suffix.lower() not in PRIVATE_STATIC_SUFFIXES
+    )
+
+
 class BridgeHandler(SimpleHTTPRequestHandler):
+    cors_origin = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ASSETS), **kwargs)
 
     def log_message(self, fmt, *args):
         return
 
+    def parse_request(self):
+        self.cors_origin = None
+        if not super().parse_request():
+            return False
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or not is_loopback_authority(hosts[0]):
+            self.send_error(403, "Loopback Host required")
+            return False
+        origins = self.headers.get_all("Origin", [])
+        if len(origins) == 1 and is_allowed_origin(origins[0]):
+            self.cors_origin = origins[0]
+        elif origins and self.command in {"POST", "OPTIONS"}:
+            self.send_error(403, "Origin not allowed")
+            return False
+        return True
+
     def end_headers(self):
-        path = self.path.split("?", 1)[0]
+        path = getattr(self, "path", "").split("?", 1)[0]
         if path.endswith((".html", ".json", ".js")):
             self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Vary", "Origin")
+        if self.cors_origin is not None:
+            self.send_header("Access-Control-Allow-Origin", self.cors_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
         super().end_headers()
 
     def send_json(self, payload: dict, status: int = 200):
@@ -417,17 +488,26 @@ class BridgeHandler(SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def local_origin_allowed(self) -> bool:
-        origin = self.headers.get("Origin", "")
-        return (
-            not origin
-            or origin.startswith(f"http://127.0.0.1:{PORT}")
-            or origin.startswith(f"http://localhost:{PORT}")
-        )
-
     def do_OPTIONS(self):
         self.send_response(204)
         self.end_headers()
+
+    def send_head(self):
+        root = Path(self.directory)
+        path = Path(self.translate_path(self.path))
+        try:
+            requested = path.relative_to(root)
+            resolved = path.resolve().relative_to(root.resolve())
+            if (
+                is_public_static_path(requested)
+                and is_public_static_path(resolved)
+                and path.is_file()
+            ):
+                return super().send_head()
+        except (OSError, RuntimeError, ValueError):
+            pass
+        self.send_error(404)
+        return None
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -451,15 +531,6 @@ class BridgeHandler(SimpleHTTPRequestHandler):
         if path != "/config.json":
             self.send_error(404)
             return
-        if not self.local_origin_allowed():
-            self.send_json(
-                {
-                    "ok": False,
-                    "error": "config writes must come from the local bridge page",
-                },
-                403,
-            )
-            return
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError:
@@ -480,19 +551,19 @@ class BridgeHandler(SimpleHTTPRequestHandler):
             self.send_json({"ok": False, "errors": errors, **config_payload()}, 422)
             return
         try:
-            existing = read_json(BRANDING_USER_FILE)
-            existing.update(clean)
-            BRANDING_USER_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = BRANDING_USER_FILE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(BRANDING_USER_FILE)
-            branding = load_branding()
-            write_branding_js(branding)
+            with _config_lock:
+                existing = read_json(BRANDING_USER_FILE)
+                existing.update(clean)
+                atomic_write_text(
+                    BRANDING_USER_FILE, json.dumps(existing, indent=2) + "\n"
+                )
+                branding = load_branding()
+                write_branding_js(branding)
+                if "logoFile" in clean or "logoOpacity" in clean:
+                    queue_logo_apply(branding)
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, 500)
             return
-        if "logoFile" in clean or "logoOpacity" in clean:
-            queue_logo_apply(branding)
         self.send_json({"ok": True, **config_payload()})
 
     def do_HEAD(self):
