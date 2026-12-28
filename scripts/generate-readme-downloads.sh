@@ -43,7 +43,7 @@ new_block = f"{start}\n{table}\n{end}"
 import re
 updated = re.sub(
     rf"{re.escape(start)}.*?{re.escape(end)}",
-    new_block,
+    lambda _: new_block,
     readme,
     count=1,
     flags=re.DOTALL,
