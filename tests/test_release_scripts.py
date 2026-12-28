@@ -77,3 +77,24 @@ def test_package_keeps_previous_archive_on_validation_failure(repository):
     assert "FAIL: personal data in cozy-cabin-yeti-v1.1.3.zip" in result.stdout
     assert {path.name: path.read_bytes() for path in dist.iterdir()} == current
     assert (repository / "README.md").read_bytes() == readme
+
+
+def test_package_only_prunes_old_versions_of_exact_template_slug(repository):
+    template = repository / "templates/cozy-cabin-yeti"
+    manifest_path = template / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    old_version = manifest["version"]
+    manifest["version"] = "3.0.0"
+    manifest_path.write_text(json.dumps(manifest))
+    dist = repository / "dist"
+    old_release = dist / f"{template.name}-v{old_version}.zip"
+    sibling_release = dist / f"{template.name}-v2-v1.0.0.zip"
+    contents = old_release.read_bytes()
+    sibling_release.write_bytes(contents)
+
+    result = run_script(repository, "package", template.name)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not old_release.exists()
+    assert (dist / f"{template.name}-v3.0.0.zip").is_file()
+    assert sibling_release.read_bytes() == contents

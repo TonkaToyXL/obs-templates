@@ -73,6 +73,7 @@ publish_one() {
   mv -f "$candidate" "$out"
   for old_zip in "$DIST/${id}-v"*.zip; do
     [[ "$old_zip" == "$out" ]] && continue
+    [[ "${old_zip##*/}" =~ ^${id}-v[0-9]+\.[0-9]+\.[0-9]+\.zip$ ]] || continue
     rm -f "$old_zip"
   done
   echo "created $out"
